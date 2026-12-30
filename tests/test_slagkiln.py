@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import copy
+import io
+import json
 import math
 import os
 import re
+import shutil
+import struct
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from slagkiln.analyzer import analyze_connectivity_graph, format_analysis_report
 from slagkiln.cli import build_parser
 from slagkiln.cli import main as cli_main
 from slagkiln.config import (
@@ -31,7 +37,10 @@ from slagkiln.geometry import (
     oriented_face,
 )
 from slagkiln.layout import build_arena_text, build_slagkiln_map
+from slagkiln.levelshot import generate_levelshots
+from slagkiln.manifest import build_replay_manifest, verify_replay_manifest, write_replay_manifest_atomic
 from slagkiln.validator import (
+    _jpeg_dimensions,
     has_clear_los,
     simulate_jumppad,
     validate_compiled_artifacts,
@@ -461,6 +470,166 @@ class TestSlagKilnFullMapAndArtifacts(unittest.TestCase):
             p = self.cfg.schematics_dir / fname
             self.assertTrue(p.is_file(), f"Missing schematic {p}")
             self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_deterministic_seed_replay_manifest_and_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sk_man_") as td1, tempfile.TemporaryDirectory(prefix="sk_man2_") as td2:
+            rc1 = cli_main(["generate", "--seed", "1337", "--build-dir", td1])
+            rc2 = cli_main(["generate", "--seed", "1337", "--build-dir", td2])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+
+            m1_path = Path(td1) / "replay_manifest.json"
+            m2_path = Path(td2) / "replay_manifest.json"
+            m1 = json.loads(m1_path.read_text(encoding="utf-8"))
+            m2 = json.loads(m2_path.read_text(encoding="utf-8"))
+            # Identical seed across two independent builds yields bit-identical manifest digests
+            self.assertEqual(m1["seed"], 1337)
+            self.assertEqual(m1["replay_id"], m2["replay_id"])
+            self.assertEqual(m1["geometry_sha256"], m2["geometry_sha256"])
+            self.assertEqual(m1["sources"], m2["sources"])
+
+            # Different seed changes replay_id while preserving identical geometry_sha256
+            m_other = build_replay_manifest(self.doc, seed=9999)
+            self.assertNotEqual(m_other["replay_id"], m1["replay_id"])
+            self.assertEqual(m_other["geometry_sha256"], m1["geometry_sha256"])
+
+            # CLI manifest --verify passes on clean build
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                vrc = cli_main(["manifest", "--verify", str(m1_path), "--build-dir", td1, "--json"])
+            self.assertEqual(vrc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["verified"])
+
+            # Tampering with generated .map on disk is caught by manifest --verify
+            map_file = Path(td1) / "vfs" / "baseq3" / "maps" / "slagkiln.map"
+            map_file.write_text(map_file.read_text(encoding="utf-8") + "\n// tampered\n", encoding="utf-8")
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                vrc_bad = cli_main(["manifest", "--verify", str(m1_path), "--build-dir", td1, "--json"])
+            self.assertEqual(vrc_bad, 1)
+            vdata_bad = json.loads(buf2.getvalue())
+            self.assertFalse(vdata_bad["verified"])
+            self.assertTrue(any("on-disk" in m for m in vdata_bad["mismatches"]))
+
+            # Tamper bypass / malformed input guards in verify_replay_manifest()
+            m_empty_src = copy.deepcopy(m1)
+            m_empty_src["sources"] = {}
+            res_empty = verify_replay_manifest(m_empty_src, self.doc)
+            self.assertFalse(res_empty["verified"])
+            self.assertTrue(any("required source" in mm for mm in res_empty["mismatches"]))
+
+            m_list_src = copy.deepcopy(m1)
+            m_list_src["sources"] = ["x"]
+            res_list = verify_replay_manifest(m_list_src, self.doc)
+            self.assertFalse(res_list["verified"])
+
+            for bad_seed in ("abc", True, None):
+                m_bad_seed = copy.deepcopy(m1)
+                m_bad_seed["seed"] = bad_seed
+                res_bs = verify_replay_manifest(m_bad_seed, self.doc)
+                self.assertFalse(res_bs["verified"])
+
+            # Compiled artifact tamper detection (.pk3 / .bsp modified on disk or stripped from manifest)
+            tcfg = ProjectConfig.resolve(project_root=PROJECT_ROOT, build_dir=Path(td2))
+            tcfg.bsp_path.parent.mkdir(parents=True, exist_ok=True)
+            tcfg.bsp_path.write_bytes(b"FAKE_BSP_V1")
+            tcfg.pk3_path.write_bytes(b"FAKE_PK3_V1")
+            m_comp = build_replay_manifest(self.doc, tcfg, seed=42)
+            self.assertTrue(verify_replay_manifest(m_comp, self.doc, tcfg)["verified"])
+
+            # Tamper .pk3 on disk -> caught!
+            tcfg.pk3_path.write_bytes(b"TAMPERED_PK3")
+            res_pk3_tamp = verify_replay_manifest(m_comp, self.doc, tcfg)
+            self.assertFalse(res_pk3_tamp["verified"])
+            self.assertTrue(any("compiled artifact 'pk3'" in mm for mm in res_pk3_tamp["mismatches"]))
+
+            # Strip compiled_artifacts from manifest while files exist on disk -> caught!
+            tcfg.pk3_path.write_bytes(b"FAKE_PK3_V1")
+            m_stripped = copy.deepcopy(m_comp)
+            m_stripped["compiled_artifacts"] = {}
+            res_strip = verify_replay_manifest(m_stripped, self.doc, tcfg)
+            self.assertFalse(res_strip["verified"])
+
+            # Mutually exclusive CLI flags exit 2
+            with self.assertRaises(SystemExit) as cm_man:
+                cli_main(["manifest", "--verify", str(m1_path), "--out", str(m2_path)])
+            self.assertEqual(cm_man.exception.code, 2)
+            with self.assertRaises(SystemExit) as cm_ana:
+                cli_main(["--analyze", "validate"])
+            self.assertEqual(cm_ana.exception.code, 2)
+
+    def test_connectivity_reachability_graph_analyzer_and_cli(self) -> None:
+        report = analyze_connectivity_graph(self.doc, self.cfg)
+        self.assertEqual(report["map_name"], "slagkiln")
+        self.assertTrue(report["reachability"]["strongly_connected"])
+        self.assertEqual(report["reachability"]["scc_count"], 1)
+        self.assertEqual(report["reachability"]["dead_end_nodes"], [])
+        self.assertEqual(report["reachability"]["unreachable_key_pairs"], 0)
+        self.assertTrue(report["reachability"]["all_tiers_mutually_reachable"])
+        self.assertTrue(report["symmetry"]["is_180_symmetric"])
+        self.assertEqual(len(report["vertical_connectors"]["stairs"]), 4)
+        self.assertEqual(len(report["vertical_connectors"]["jump_pads"]), 4)
+        self.assertTrue(all(j["clean_arc"] for j in report["vertical_connectors"]["jump_pads"]))
+        self.assertTrue(len(report["vertical_connectors"]["top_bottlenecks"]) >= 1)
+        self.assertTrue(report["aas_routes"]["available"])
+        self.assertEqual(report["aas_routes"]["jump_pad"], 4)
+
+        txt = format_analysis_report(report)
+        self.assertIn("Slag Kiln v1.1.0", txt)
+        self.assertIn("strongly_connected=True", txt)
+
+        # Top-level --analyze --json CLI flag works without subcommand
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--analyze", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["reachability"]["strongly_connected"])
+
+    def test_validator_improvements_and_atomic_levelshots(self) -> None:
+        # Stacked entity origin detection
+        mut = copy.deepcopy(self.doc)
+        first_item = next(e for e in mut.entities if e.classname.startswith("item_"))
+        mut.entities.append(copy.deepcopy(first_item))
+        checks = {r.name: r for r in validate_map_document(mut, self.cfg)}
+        self.assertFalse(checks["entity_embedding_audit"].passed)
+        self.assertTrue(any("Stacked entity origin" in d for d in checks["entity_embedding_audit"].details))
+
+        # Corrupt JPEG segment length 0 or 0x0 SOF dimensions must return None cleanly
+        self.assertIsNone(_jpeg_dimensions(b"\xff\xd8\xff\xe0\x00\x00abc"))
+        self.assertIsNone(_jpeg_dimensions(b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x00\x00\x00\x01\x01\x11\x00"))
+
+        # Out-of-bounds BSP shader/drawsurface lumps & corrupt PK3 (BadZipFile) caught cleanly
+        with tempfile.TemporaryDirectory(prefix="sk_bsp_") as td:
+            tcfg = ProjectConfig.resolve(project_root=PROJECT_ROOT, build_dir=Path(td))
+            tcfg.bsp_path.parent.mkdir(parents=True, exist_ok=True)
+            hdr = bytearray(152)
+            struct.pack_into("<4sI", hdr, 0, b"IBSP", 47)
+            struct.pack_into("<II", hdr, 8 + 0 * 8, 999999, 256)
+            struct.pack_into("<II", hdr, 8 + 1 * 8, 999999, 72)
+            struct.pack_into("<II", hdr, 8 + 13 * 8, 999999, 104)
+            tcfg.bsp_path.write_bytes(bytes(hdr))
+            tcfg.pk3_path.write_bytes(b"NOT A ZIP FILE")
+            arts = {r.name: r for r in validate_compiled_artifacts(tcfg)}
+            self.assertFalse(arts["bsp_ibsp_v47_header"].passed)
+            self.assertFalse(arts["pk3_package_integrity"].passed)
+            self.assertTrue(any("Corrupt PK3" in d for d in arts["pk3_package_integrity"].details))
+
+            # validate --json emits structured JSON even when failing on corrupt BSP + PK3
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                vrc = cli_main(["validate", "--json", "--build-dir", td])
+            self.assertEqual(vrc, 1)
+            self.assertFalse(json.loads(buf.getvalue())["passed"])
+
+        # Atomic levelshot generation & dimension verification in isolated /tmp
+        if shutil.which("ffmpeg"):
+            with tempfile.TemporaryDirectory(prefix="sk_ls_") as td:
+                lcfg = ProjectConfig.resolve(project_root=PROJECT_ROOT, build_dir=Path(td))
+                full_jpg, prev_jpg = generate_levelshots(self.doc, lcfg)
+                self.assertEqual(_jpeg_dimensions(full_jpg.read_bytes()), (1920, 1080))
+                self.assertEqual(_jpeg_dimensions(prev_jpg.read_bytes()), (256, 256))
+                self.assertEqual(list(full_jpg.parent.glob(".*.tmp.*")), [])
 
 
 if __name__ == "__main__":

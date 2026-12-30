@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+import os
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import cairo
@@ -12,6 +15,7 @@ from . import MAP_LONGNAME, MAP_NAME
 from .config import ProjectConfig
 from .geometry import MapDocument
 from .layout import Z_SKY, Z_T0
+from .validator import _jpeg_dimensions
 
 
 def _iso_project(x: float, y: float, z: float, cx: float, cy: float, scale: float) -> tuple[float, float]:
@@ -221,10 +225,27 @@ def _render_levelshot_png(doc: MapDocument, out_png: Path, width: int, height: i
         ctx.select_font_face("DejaVu Sans Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         ctx.set_source_rgba(0.75, 0.80, 0.86, 0.78)
         ctx.set_font_size(20)
-        tag = f"MAP: {MAP_NAME}   |   3 TIERS   |   4 JUMP PADS   |   SMOOTH WEAPCLIP STAIRS"
+        tag = (
+            f"MAP: {MAP_NAME}   |   3 TIERS   |   {len(doc.jump_pads)} JUMP PADS   |   "
+            f"{len(doc.stairs)} SMOOTH WEAPCLIP STAIRS"
+        )
         ext = ctx.text_extents(tag)
         ctx.move_to(width - 64 - ext.width, 64)
         ctx.show_text(tag)
+
+        # Subtle architectural corner registration ticks for framing polish
+        ctx.set_source_rgba(0.95, 0.52, 0.14, 0.45)
+        ctx.set_line_width(2.0)
+        for rx, ry, dx, dy in (
+            (32, 32, 24, 24),
+            (width - 32, 32, -24, 24),
+            (32, height - 32, 24, -24),
+            (width - 32, height - 32, -24, -24),
+        ):
+            ctx.move_to(rx, ry + dy)
+            ctx.line_to(rx, ry)
+            ctx.line_to(rx + dx, ry)
+            ctx.stroke()
     else:
         # Clean compact 256x256 browser tile
         ctx.set_source_rgba(0.03, 0.04, 0.05, 0.78)
@@ -241,30 +262,48 @@ def _render_levelshot_png(doc: MapDocument, out_png: Path, width: int, height: i
         ctx.show_text(MAP_LONGNAME.upper())
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    surface.write_to_png(str(out_png))
+    tmp_png = out_png.parent / f".{out_png.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        surface.write_to_png(str(tmp_png))
+        os.replace(tmp_png, out_png)
+    except Exception:
+        tmp_png.unlink(missing_ok=True)
+        raise
 
 
-def _png_to_jpg(src_png: Path, dst_jpg: Path) -> None:
+def _png_to_jpg(src_png: Path, dst_jpg: Path, expected_wh: tuple[int, int] | None = None) -> None:
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg binary not found in PATH; required for JPEG levelshot conversion")
     dst_jpg.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v", "error",
-            "-i", str(src_png),
-            "-q:v", "2",
-            str(dst_jpg),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg JPEG conversion failed: {proc.stderr}")
+    tmp_jpg = dst_jpg.parent / f".{dst_jpg.stem}.tmp.{os.getpid()}.{time.monotonic_ns()}.jpg"
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v", "error",
+                "-i", str(src_png),
+                "-q:v", "2",
+                str(tmp_jpg),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not tmp_jpg.is_file():
+            raise RuntimeError(f"ffmpeg JPEG conversion failed: {proc.stderr}")
+        if expected_wh is not None:
+            wh = _jpeg_dimensions(tmp_jpg.read_bytes())
+            if wh != expected_wh:
+                raise RuntimeError(f"Rendered JPEG {dst_jpg.name} dimensions {wh} != expected {expected_wh}")
+        os.replace(tmp_jpg, dst_jpg)
+    except Exception:
+        tmp_jpg.unlink(missing_ok=True)
+        raise
 
 
 def generate_levelshots(doc: MapDocument, cfg: ProjectConfig) -> tuple[Path, Path]:
-    """Generate 1920x1080 full levelshot and 256x256 preview JPEG for the .pk3."""
+    """Generate 1920x1080 full levelshot and 256x256 preview JPEG atomically for the .pk3."""
     tmp_dir = cfg.build_dir / "levelshots_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -274,6 +313,6 @@ def generate_levelshots(doc: MapDocument, cfg: ProjectConfig) -> tuple[Path, Pat
     _render_levelshot_png(doc, full_png, 1920, 1080, compact=False)
     _render_levelshot_png(doc, prev_png, 256, 256, compact=True)
 
-    _png_to_jpg(full_png, cfg.levelshot_path)
-    _png_to_jpg(prev_png, cfg.preview_levelshot_path)
+    _png_to_jpg(full_png, cfg.levelshot_path, expected_wh=(1920, 1080))
+    _png_to_jpg(prev_png, cfg.preview_levelshot_path, expected_wh=(256, 256))
     return cfg.levelshot_path, cfg.preview_levelshot_path

@@ -17,6 +17,10 @@
   - `jp_nw_low` / `jp_se_low`: Tier 0 corner wells → Tier 1 West/East High Decks.
   - `jp_sw_mid` / `jp_ne_mid`: Tier 1 High Decks → Tier 2 South/North Upper Gantries.
   - Verified against exact Quake III/QL ballistic gravity (`800 u/s²`) and `30×30×56` player AABB collision checks, and solved natively by `mbspc` bot AI (`4 jump pad` + `27 rocket jump` reachabilities).
+- **Deterministic Seed Replay Manifest, Connectivity Graph Analyzer & Hardened Validator/Levelshots (`v1.1.0`)**:
+  - **Deterministic Seed Replay Manifest (`replay_manifest.json`)**: `generate --seed <N>` and `manifest [--seed <N>] [--out <path>] [--verify <manifest.json>] [--json]` compute canonical order-independent `geometry_sha256`, per-source SHA-256 checksums, replay IDs, and compiled artifact digests with atomic `fsync` writes and tamper detection.
+  - **Connectivity & Reachability Graph Analyzer (`--analyze [--json]` / `analyze [--json]`)**: Builds a directed multi-tier navigation graph across all spawns, pickups, callout hubs, staircases, ballistic jump pads, and drop-down shafts; verifies Tarjan strong connectivity (1 SCC, 0 dead ends, 0 unreachable pairs), computes graph diameter and choke-point centrality, and cross-checks compiled `aas.log` bot routes.
+  - **Validator & Levelshot Hardening**: Stacked gameplay entity detection, BSP lump-bounds validation, malformed JPEG SOF segment guard, `validate --json`, dynamic levelshot metadata headers with corner framing ticks, and atomic JPEG levelshot conversion with immediate `1920x1080` / `256x256` dimension verification.
 
 ## Quick Start
 
@@ -25,28 +29,29 @@
 - NetRadiant-Custom (`q3map2` & `mbspc`, auto-detected in `~/.local/opt/netradiant-custom` or set `--nrc-bin-dir` / `NRC_BIN_DIR`)
 - Python 3.11+ with `pycairo` and `ffmpeg` (for 2D blueprint PNGs and JPEG levelshots)
 
-### Build, Validate & Deploy
+### Build, Analyze, Manifest & Deploy
 
 ```bash
+# Connectivity & reachability graph analysis (human-readable or JSON)
+python3 slagkiln_cli.py --analyze --json
+
+# Generate deterministic sources + replay_manifest.json and verify replay integrity
+python3 slagkiln_cli.py generate --seed 1337
+python3 slagkiln_cli.py manifest --verify build/replay_manifest.json --json
+
+# Machine-readable validation report
+python3 slagkiln_cli.py validate --json
+
 # Run the complete pipeline: generate -> schematics -> compile (BSP/VIS/LIGHT/AAS) -> PK3 -> validate -> deploy
 python3 slagkiln_cli.py all
 
 # Fast draft lighting pass for rapid layout iteration
 python3 slagkiln_cli.py build --fast-light
-
-# Run only 2D multi-tier floorplan + elevation cross-section blueprints
-python3 slagkiln_cli.py schematics
-
-# Override Quake Live or Steam profile paths explicitly
-python3 slagkiln_cli.py all \
-  --ql-dir "/path/to/Quake Live" \
-  --steam-id "<Steam64ID>" \
-  --nrc-bin-dir "/path/to/netradiant-custom/usr/bin"
 ```
 
 ### Launch in Quake Live
 
-Open the in-game console (`~`) and run:
+Open the in-game console (`~`):
 
 ```text
 /sv_pure 0; devmap slagkiln ca
@@ -63,10 +68,6 @@ To test bots in Clan Arena or FFA:
 ```text
 /addbot sarge 4
 ```
-
-### Editing in NetRadiant-Custom GUI
-
-The generated map source (`build/vfs/baseq3/maps/slagkiln.map`), custom shader (`build/vfs/baseq3/scripts/slagkiln.shader`), and curated `shaderlist.txt` are standard Quake III/QL format and can be opened directly in NetRadiant-Custom anytime for hand-detailing or visual inspection.
 
 ## Running Automated Tests
 

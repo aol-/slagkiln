@@ -28,6 +28,25 @@ class CheckResult:
     summary: str
     details: list[str] = field(default_factory=list)
 
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "passed": self.passed,
+            "summary": self.summary,
+            "details": list(self.details),
+        }
+
+
+def checks_to_dict(results: list[CheckResult]) -> dict[str, object]:
+    passed_n = sum(1 for r in results if r.passed)
+    return {
+        "passed": all(r.passed for r in results),
+        "total": len(results),
+        "passed_count": passed_n,
+        "failed_count": len(results) - passed_n,
+        "checks": [r.to_dict() for r in results],
+    }
+
 
 @dataclass
 class TrajectoryReport:
@@ -320,13 +339,16 @@ def validate_map_document(doc: MapDocument, cfg: ProjectConfig) -> list[CheckRes
     collisions: list[str] = []
     total_checked = 0
     if cfg.pak00_path.is_file():
-        with zipfile.ZipFile(cfg.pak00_path, "r") as zf:
-            for n in zf.namelist():
-                low = n.lower()
-                if low.startswith("maps/") and low.endswith(".bsp"):
-                    total_checked += 1
-                    if Path(low).stem == cfg.map_name.lower():
-                        collisions.append(f"pak00.pk3:{n}")
+        try:
+            with zipfile.ZipFile(cfg.pak00_path, "r") as zf:
+                for n in zf.namelist():
+                    low = n.lower()
+                    if low.startswith("maps/") and low.endswith(".bsp"):
+                        total_checked += 1
+                        if Path(low).stem == cfg.map_name.lower():
+                            collisions.append(f"pak00.pk3:{n}")
+        except (zipfile.BadZipFile, OSError) as exc:
+            collisions.append(f"Corrupt pak00.pk3 ({cfg.pak00_path}): {exc}")
     if cfg.workshop_dir and cfg.workshop_dir.is_dir():
         for pk3 in sorted(cfg.workshop_dir.rglob("*.pk3")):
             try:
@@ -657,13 +679,22 @@ def validate_map_document(doc: MapDocument, cfg: ProjectConfig) -> list[CheckRes
         )
     )
 
-    # 7. Point Entity Embedding & Intermission LOS Audit
+    # 7. Point Entity Embedding, Stacked Origin & Intermission LOS Audit
     embed_errs: list[str] = []
     opaque_brushes = [b for b in doc.worldspawn.brushes if b.role not in ("weapclip", "trigger", "grate", "slag")]
+    seen_gameplay_origins: dict[tuple[float, float, float], str] = {}
     for ent in doc.entities:
         orig = ent.origin_vec()
         if orig is None:
             continue
+        if ent.classname.startswith(("item_", "weapon_", "info_player_", "team_CTF_")):
+            key = (round(orig[0], 1), round(orig[1], 1), round(orig[2], 1))
+            if key in seen_gameplay_origins:
+                embed_errs.append(
+                    f"Stacked entity origin {key}: {ent.classname} collides with {seen_gameplay_origins[key]}"
+                )
+            else:
+                seen_gameplay_origins[key] = ent.classname
         for b in opaque_brushes:
             if b.contains_point(orig, eps=0.5):
                 embed_errs.append(f"{ent.classname} at {orig} is embedded inside solid brush '{b.tag}'")
@@ -744,46 +775,51 @@ def validate_map_document(doc: MapDocument, cfg: ProjectConfig) -> list[CheckRes
         asset_errs.append(f"pak00.pk3 not found at {cfg.pak00_path}")
     else:
         curated_stems = {s.lower() for s in CURATED_SHADERLIST}
-        with zipfile.ZipFile(cfg.pak00_path, "r") as zf:
-            pak_lower = {n.lower() for n in zf.namelist()}
-            # Load ONLY stock shaders listed in CURATED_SHADERLIST (matching q3map2's exact shaderlist.txt!)
-            stock_shaders: dict[str, str] = {}
-            for sname in zf.namelist():
-                low = sname.lower()
-                if low.startswith("scripts/") and low.endswith(".shader") and Path(low).stem in curated_stems:
-                    stock_shaders.update(_parse_shader_blocks(zf.read(sname).decode("latin1", errors="replace")))
+        pak_lower: set[str] | None = None
+        stock_shaders: dict[str, str] = {}
+        try:
+            with zipfile.ZipFile(cfg.pak00_path, "r") as zf:
+                pak_lower = {n.lower() for n in zf.namelist()}
+                # Load ONLY stock shaders listed in CURATED_SHADERLIST (matching q3map2's exact shaderlist.txt!)
+                for sname in zf.namelist():
+                    low = sname.lower()
+                    if low.startswith("scripts/") and low.endswith(".shader") and Path(low).stem in curated_stems:
+                        stock_shaders.update(_parse_shader_blocks(zf.read(sname).decode("latin1", errors="replace")))
+        except (zipfile.BadZipFile, OSError) as exc:
+            asset_errs.append(f"Corrupt pak00.pk3 ({cfg.pak00_path}): {exc}")
 
-        custom_shaders = _parse_shader_blocks(build_custom_shader_text())
-        all_shaders = {**stock_shaders, **custom_shaders}
+        if pak_lower is not None:
+            custom_shaders = _parse_shader_blocks(build_custom_shader_text())
+            all_shaders = {**stock_shaders, **custom_shaders}
 
-        def image_exists(ref: str) -> bool:
-            r = ref.lower().strip()
-            base = re.sub(r"\.(tga|jpg|jpeg|png|dds)$", "", r)
-            return any((base + ext) in pak_lower for ext in (".tga", ".jpg", ".png", ".jpeg")) or (r in pak_lower)
+            def image_exists(ref: str) -> bool:
+                r = ref.lower().strip()
+                base = re.sub(r"\.(tga|jpg|jpeg|png|dds)$", "", r)
+                return any((base + ext) in pak_lower for ext in (".tga", ".jpg", ".png", ".jpeg")) or (r in pak_lower)
 
-        def audio_exists(ref: str) -> bool:
-            r = ref.lower().replace("\\", "/").strip()
-            base = re.sub(r"\.(wav|ogg)$", "", r)
-            return any((base + ext) in pak_lower for ext in (".wav", ".ogg")) or (r in pak_lower)
+            def audio_exists(ref: str) -> bool:
+                r = ref.lower().replace("\\", "/").strip()
+                base = re.sub(r"\.(wav|ogg)$", "", r)
+                return any((base + ext) in pak_lower for ext in (".wav", ".ogg")) or (r in pak_lower)
 
-        for tex in used_textures:
-            full = f"textures/{tex}".lower()
-            if full in all_shaders:
-                is_custom = full in custom_shaders
-                for ref in _extract_shader_image_refs(all_shaders[full], include_editorimage=is_custom):
-                    if not image_exists(ref):
-                        asset_errs.append(f"Shader '{full}' references missing image '{ref}'")
-            elif not image_exists(full):
-                asset_errs.append(f"Texture '{full}' missing from pak00.pk3 and curated/custom shaders")
+            for tex in used_textures:
+                full = f"textures/{tex}".lower()
+                if full in all_shaders:
+                    is_custom = full in custom_shaders
+                    for ref in _extract_shader_image_refs(all_shaders[full], include_editorimage=is_custom):
+                        if not image_exists(ref):
+                            asset_errs.append(f"Shader '{full}' references missing image '{ref}'")
+                elif not image_exists(full):
+                    asset_errs.append(f"Texture '{full}' missing from pak00.pk3 and curated/custom shaders")
 
-        # Validate music & target_speaker audio refs
-        music = doc.worldspawn.properties.get("music")
-        if music and not audio_exists(music):
-            asset_errs.append(f"worldspawn music '{music}' missing from pak00.pk3")
-        for ent in doc.entities:
-            noise = ent.properties.get("noise")
-            if noise and not audio_exists(noise):
-                asset_errs.append(f"{ent.classname} noise '{noise}' missing from pak00.pk3")
+            # Validate music & target_speaker audio refs
+            music = doc.worldspawn.properties.get("music")
+            if music and not audio_exists(music):
+                asset_errs.append(f"worldspawn music '{music}' missing from pak00.pk3")
+            for ent in doc.entities:
+                noise = ent.properties.get("noise")
+                if noise and not audio_exists(noise):
+                    asset_errs.append(f"{ent.classname} noise '{noise}' missing from pak00.pk3")
 
     results.append(
         CheckResult(
@@ -824,72 +860,83 @@ def validate_compiled_artifacts(cfg: ProjectConfig) -> list[CheckResult]:
             magic, ver = struct.unpack_from("<4sI", data, 0)
             if magic != b"IBSP" or ver != 47:
                 bsp_errs.append(f"Expected IBSP v47, got {magic!r} v{ver}")
-            # Lumps: 0=entities, 1=shaders, 13=drawsurfaces, 14=lightmaps, 16=visdata
-            lumps = [struct.unpack_from("<II", data, 8 + i * 8) for i in range(17)]
-            ent_len = lumps[0][1]
-            sh_off, sh_len = lumps[1]
-            ds_off, ds_len = lumps[13]
-            lm_len = lumps[14][1]
-            vis_len = lumps[16][1]
-            if ent_len == 0:
-                bsp_errs.append("BSP entities lump is empty")
-            if lm_len == 0:
-                bsp_errs.append("BSP lightmaps lump is empty (lighting stage missing?)")
-            if vis_len == 0:
-                bsp_errs.append("BSP visdata lump is empty (VIS stage missing?)")
-            # Confirm zero visible drawsurfaces reference missing 'noshader'
-            if sh_len > 0 and ds_len > 0:
-                bsp_shaders = [
-                    struct.unpack_from("<64sII", data, sh_off + i * 72)[0].split(b"\x00", 1)[0].decode("latin1")
-                    for i in range(sh_len // 72)
-                ]
-                noshader_ds = 0
-                for i in range(ds_len // 104):
-                    sh_num = struct.unpack_from("<i", data, ds_off + i * 104)[0]
-                    if sh_num < 0 or sh_num >= len(bsp_shaders) or bsp_shaders[sh_num] == "noshader":
-                        noshader_ds += 1
-                if noshader_ds > 0:
-                    bsp_errs.append(f"BSP contains {noshader_ds} drawsurfaces using missing 'noshader'")
-            bsp_summary = (
-                f"IBSP v{ver}, size={len(data):,}B, entities={ent_len:,}B, "
-                f"lightmaps={lm_len // (128 * 128 * 3)} pages ({lm_len:,}B), vis={vis_len:,}B"
-            )
-            # Analyze actual baked lightmap exposure & color balance for vivid.cfg readability
-            if lm_len > 0:
-                lm_off = lumps[14][0]
-                lm_bytes = data[lm_off : lm_off + lm_len]
-                # Count non-zero allocated texels (unallocated atlas padding is 0,0,0)
-                r_sum = g_sum = b_sum = active = blown = 0
-                for idx in range(0, len(lm_bytes) - 2, 3):
-                    r, g, b = lm_bytes[idx], lm_bytes[idx + 1], lm_bytes[idx + 2]
-                    if r or g or b:
-                        active += 1
-                        r_sum += r
-                        g_sum += g
-                        b_sum += b
-                        if r >= 250 and g >= 250 and b >= 250:
-                            blown += 1
-                if active > 0:
-                    mr, mg, mb = r_sum / active, g_sum / active, b_sum / active
-                    blown_pct = 100.0 * blown / active
-                    lm_errs: list[str] = []
-                    if (mr + mg + mb) / 3.0 < 20.0:
-                        lm_errs.append(f"Baked lightmaps too dark: mean RGB=({mr:.1f},{mg:.1f},{mb:.1f})")
-                    if blown_pct > 10.0:
-                        lm_errs.append(f"Too many white-clipped lightmap texels ({blown_pct:.1f}% > 10%)")
-                    if mg > max(mr, mb) + 8.0:
-                        lm_errs.append(f"Unintended green cast in lightmaps: mean RGB=({mr:.1f},{mg:.1f},{mb:.1f})")
-                    results.append(
-                        CheckResult(
-                            name="lightmap_exposure_audit",
-                            passed=len(lm_errs) == 0,
-                            summary=(
-                                f"Baked lightmaps ({active:,} active texels): mean RGB=({mr:.1f},{mg:.1f},{mb:.1f}), "
-                                f"white-clipped={blown_pct:.2f}% (vivid.cfg contrast OK)"
-                            ),
-                            details=lm_errs,
+            else:
+                # Lumps: 0=entities, 1=shaders, 13=drawsurfaces, 14=lightmaps, 16=visdata
+                lumps = [struct.unpack_from("<II", data, 8 + i * 8) for i in range(17)]
+                lump_bounds_ok = True
+                for lidx, (loff, llen) in enumerate(lumps):
+                    if loff + llen > len(data):
+                        lump_bounds_ok = False
+                        bsp_errs.append(f"BSP lump #{lidx} ({loff}+{llen}) exceeds file size ({len(data)})")
+                ent_len = lumps[0][1]
+                sh_off, sh_len = lumps[1]
+                ds_off, ds_len = lumps[13]
+                lm_off, lm_len = lumps[14]
+                vis_len = lumps[16][1]
+                if ent_len == 0:
+                    bsp_errs.append("BSP entities lump is empty")
+                if lm_len == 0:
+                    bsp_errs.append("BSP lightmaps lump is empty (lighting stage missing?)")
+                if vis_len == 0:
+                    bsp_errs.append("BSP visdata lump is empty (VIS stage missing?)")
+                # Confirm zero visible drawsurfaces reference missing 'noshader'
+                if (
+                    lump_bounds_ok
+                    and sh_len > 0
+                    and ds_len > 0
+                    and (sh_off + sh_len <= len(data))
+                    and (ds_off + ds_len <= len(data))
+                ):
+                    bsp_shaders = [
+                        struct.unpack_from("<64sII", data, sh_off + i * 72)[0].split(b"\x00", 1)[0].decode("latin1")
+                        for i in range(sh_len // 72)
+                    ]
+                    noshader_ds = 0
+                    for i in range(ds_len // 104):
+                        sh_num = struct.unpack_from("<i", data, ds_off + i * 104)[0]
+                        if sh_num < 0 or sh_num >= len(bsp_shaders) or bsp_shaders[sh_num] == "noshader":
+                            noshader_ds += 1
+                    if noshader_ds > 0:
+                        bsp_errs.append(f"BSP contains {noshader_ds} drawsurfaces using missing 'noshader'")
+                bsp_summary = (
+                    f"IBSP v{ver}, size={len(data):,}B, entities={ent_len:,}B, "
+                    f"lightmaps={lm_len // (128 * 128 * 3)} pages ({lm_len:,}B), vis={vis_len:,}B"
+                )
+                # Analyze actual baked lightmap exposure & color balance for vivid.cfg readability
+                if lump_bounds_ok and lm_len > 0 and (lm_off + lm_len <= len(data)):
+                    lm_bytes = data[lm_off : lm_off + lm_len]
+                    # Count non-zero allocated texels (unallocated atlas padding is 0,0,0)
+                    r_sum = g_sum = b_sum = active = blown = 0
+                    for idx in range(0, len(lm_bytes) - 2, 3):
+                        r, g, b = lm_bytes[idx], lm_bytes[idx + 1], lm_bytes[idx + 2]
+                        if r or g or b:
+                            active += 1
+                            r_sum += r
+                            g_sum += g
+                            b_sum += b
+                            if r >= 250 and g >= 250 and b >= 250:
+                                blown += 1
+                    if active > 0:
+                        mr, mg, mb = r_sum / active, g_sum / active, b_sum / active
+                        blown_pct = 100.0 * blown / active
+                        lm_errs: list[str] = []
+                        if (mr + mg + mb) / 3.0 < 20.0:
+                            lm_errs.append(f"Baked lightmaps too dark: mean RGB=({mr:.1f},{mg:.1f},{mb:.1f})")
+                        if blown_pct > 10.0:
+                            lm_errs.append(f"Too many white-clipped lightmap texels ({blown_pct:.1f}% > 10%)")
+                        if mg > max(mr, mb) + 8.0:
+                            lm_errs.append(f"Unintended green cast in lightmaps: mean RGB=({mr:.1f},{mg:.1f},{mb:.1f})")
+                        results.append(
+                            CheckResult(
+                                name="lightmap_exposure_audit",
+                                passed=len(lm_errs) == 0,
+                                summary=(
+                                    f"Baked lightmaps ({active:,} active texels): mean RGB=({mr:.1f},{mg:.1f},{mb:.1f}), "
+                                    f"white-clipped={blown_pct:.2f}% (vivid.cfg contrast OK)"
+                                ),
+                                details=lm_errs,
+                            )
                         )
-                    )
     results.append(
         CheckResult(
             name="bsp_ibsp_v47_header",
@@ -937,23 +984,26 @@ def validate_compiled_artifacts(cfg: ProjectConfig) -> list[CheckResult]:
     if not cfg.pk3_path.is_file():
         pk3_errs.append(f"Missing PK3 archive: {cfg.pk3_path}")
     else:
-        with zipfile.ZipFile(cfg.pk3_path, "r") as zf:
-            bad = zf.testzip()
-            if bad is not None:
-                pk3_errs.append(f"Corrupt ZIP entry: {bad}")
-            names = set(zf.namelist())
-            for req in required_entries:
-                if req not in names:
-                    pk3_errs.append(f"Missing required PK3 member: {req}")
-            # Verify JPEG dimensions from SOF0/SOF2 marker directly (zero external deps!)
-            for entry, expected_wh in [
-                (f"levelshots/{cfg.map_name}.jpg", (1920, 1080)),
-                (f"levelshots/preview/{cfg.map_name}.jpg", (256, 256)),
-            ]:
-                if entry in names:
-                    wh = _jpeg_dimensions(zf.read(entry))
-                    if wh != expected_wh:
-                        pk3_errs.append(f"{entry}: expected {expected_wh}, got {wh}")
+        try:
+            with zipfile.ZipFile(cfg.pk3_path, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    pk3_errs.append(f"Corrupt ZIP entry: {bad}")
+                names = set(zf.namelist())
+                for req in required_entries:
+                    if req not in names:
+                        pk3_errs.append(f"Missing required PK3 member: {req}")
+                # Verify JPEG dimensions from SOF0/SOF2 marker directly (zero external deps!)
+                for entry, expected_wh in [
+                    (f"levelshots/{cfg.map_name}.jpg", (1920, 1080)),
+                    (f"levelshots/preview/{cfg.map_name}.jpg", (256, 256)),
+                ]:
+                    if entry in names:
+                        wh = _jpeg_dimensions(zf.read(entry))
+                        if wh != expected_wh:
+                            pk3_errs.append(f"{entry}: expected {expected_wh}, got {wh}")
+        except (zipfile.BadZipFile, OSError) as exc:
+            pk3_errs.append(f"Corrupt PK3 ZIP archive ({cfg.pk3_path.name}): {exc}")
     results.append(
         CheckResult(
             name="pk3_package_integrity",
@@ -991,8 +1041,10 @@ def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
         if i + 2 > n:
             break
         seg_len = struct.unpack_from(">H", data, i)[0]
+        if seg_len < 2:
+            return None
         if marker in (0xC0, 0xC1, 0xC2, 0xC3) and i + 7 <= n:
             h, w = struct.unpack_from(">HH", data, i + 3)
-            return (w, h)
+            return (w, h) if (w > 0 and h > 0) else None
         i += seg_len
     return None
